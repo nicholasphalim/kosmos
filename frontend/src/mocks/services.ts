@@ -200,24 +200,38 @@ const toPengguna = (p: PenggunaRow): Pengguna => ({ id: p.id, nama: p.nama, role
 /* ===================================================================== */
 
 export const tenantLease = {
-  /** Get ID Unit: unit dari sewa terbaru milik penghuni. */
+  /**
+   * Sewa yang aktif hari ini (WIB); bila tidak ada, sewa dengan tanggal mulai paling akhir.
+   * Sewa aktif didahulukan karena perpanjangan atau pindah unit boleh dibuat sebelum sewa berjalan berakhir.
+   * Tanpa ini, sewa yang baru akan dimulai terpilih dan penghuni yang masih menyewa dianggap tidak aktif.
+   */
+  sewaRelevan(cocok: (s: SewaRow) => boolean): SewaRow | undefined {
+    const hariIni = hariIniWib();
+    const daftar = db().sewa.filter(cocok);
+    const terbaruDulu = (a: SewaRow, b: SewaRow) => b.tanggal_mulai.localeCompare(a.tanggal_mulai) || b.id - a.id;
+    return (
+      daftar.filter((s) => s.tanggal_mulai <= hariIni && hariIni <= s.tanggal_selesai).sort((a, b) => b.id - a.id)[0] ??
+      daftar.sort(terbaruDulu)[0]
+    );
+  },
+
+  /** Get ID Unit: unit dari sewa penghuni yang aktif hari ini, atau sewa terbarunya bila tidak ada yang aktif. */
   getIdUnit(idPenghuni: number): number {
-    const sewa = db()
-      .sewa.filter((s) => s.id_penghuni === idPenghuni)
-      .sort((a, b) => b.tanggal_mulai.localeCompare(a.tanggal_mulai))[0];
+    const sewa = tenantLease.sewaRelevan((s) => s.id_penghuni === idPenghuni);
     if (!sewa) throw new ServiceError(404, "UNIT_TIDAK_ADA", "Penghuni tidak memiliki unit.");
     return sewa.id_unit;
   },
 
   /**
    * Get Status Sewa: dihitung dari tanggal, tidak disimpan (plan §4).
-   * Dengan idPenghuni: sewa terbaru penghuni itu di unit tersebut, supaya sewa penghuni baru di unit yang sama
-   * tidak membuat sewa penghuni lama ikut dianggap aktif. Tanpa idPenghuni: sewa terbaru unit.
+   * Dengan idPenghuni: sewa penghuni itu di unit tersebut, supaya sewa penghuni baru di unit yang sama
+   * tidak membuat sewa penghuni lama ikut dianggap aktif. Tanpa idPenghuni: sewa unit.
+   * Sewa yang aktif hari ini didahulukan daripada sewa yang baru akan dimulai (lihat sewaRelevan).
    */
   getStatusSewa(idUnit: number, idPenghuni?: number): StatusSewa {
-    const sewa = db()
-      .sewa.filter((s) => s.id_unit === idUnit && (idPenghuni === undefined || s.id_penghuni === idPenghuni))
-      .sort((a, b) => b.tanggal_mulai.localeCompare(a.tanggal_mulai))[0];
+    const sewa = tenantLease.sewaRelevan(
+      (s) => s.id_unit === idUnit && (idPenghuni === undefined || s.id_penghuni === idPenghuni),
+    );
     if (!sewa) throw new ServiceError(404, "SEWA_TIDAK_ADA", "Unit belum pernah disewa.");
     const hariIni = hariIniWib();
     const aktif = sewa.tanggal_mulai <= hariIni && hariIni <= sewa.tanggal_selesai;
@@ -281,7 +295,7 @@ export const tenantLease = {
     });
   },
 
-  /** Satu baris per penghuni: sewa terbarunya di properti pemilik. */
+  /** Satu baris per penghuni: sewa yang aktif hari ini (atau terbarunya) di properti pemilik. */
   penghuniTerdaftar(p: PenggunaRow, sw: SewaRow): PenghuniTerdaftar {
     const { id_pemilik: _, ...unit } = tenantLease.unitRingkas(sw.id_unit);
     const hariIni = hariIniWib();
@@ -300,20 +314,21 @@ export const tenantLease = {
     };
   },
 
-  /** Sewa terbaru tiap penghuni di unit milik pemilik. */
-  sewaTerbaruPerPenghuni(idPemilik: number): Map<number, SewaRow> {
+  /** Per penghuni di unit milik pemilik: sewa yang aktif hari ini, atau sewa terbaru bila tidak ada yang aktif. */
+  sewaRelevanPerPenghuni(idPemilik: number): Map<number, SewaRow> {
     const idUnit = new Set(tenantLease.unitMilik(idPemilik).map((u) => u.id));
+    const idPenghuni = new Set(db().sewa.filter((s) => idUnit.has(s.id_unit)).map((s) => s.id_penghuni));
     const hasil = new Map<number, SewaRow>();
-    for (const sw of db().sewa.filter((s) => idUnit.has(s.id_unit))) {
-      const lama = hasil.get(sw.id_penghuni);
-      if (!lama || sw.tanggal_mulai > lama.tanggal_mulai) hasil.set(sw.id_penghuni, sw);
+    for (const id of idPenghuni) {
+      const sw = tenantLease.sewaRelevan((s) => s.id_penghuni === id && idUnit.has(s.id_unit));
+      if (sw) hasil.set(id, sw);
     }
     return hasil;
   },
 
   listPenghuni(user: PenggunaRow): PenghuniTerdaftar[] {
     auth.requireRole(user, "pemilik");
-    return [...tenantLease.sewaTerbaruPerPenghuni(user.id).entries()]
+    return [...tenantLease.sewaRelevanPerPenghuni(user.id).entries()]
       .map(([idPenghuni, sw]) => tenantLease.penghuniTerdaftar(tenantLease.pengguna(idPenghuni), sw))
       .sort((a, b) => a.pengguna.nama.localeCompare(b.pengguna.nama));
   },
@@ -356,7 +371,7 @@ export const tenantLease = {
 
   ubahPenghuni(user: PenggunaRow, idPengguna: number, req: UbahPenghuniRequest): PenghuniTerdaftar {
     auth.requireRole(user, "pemilik");
-    const sw = tenantLease.sewaTerbaruPerPenghuni(user.id).get(idPengguna);
+    const sw = tenantLease.sewaRelevanPerPenghuni(user.id).get(idPengguna);
     if (!sw) throw new ServiceError(404, "PENGHUNI_TIDAK_ADA", "Penghuni tidak ditemukan di properti Anda.");
     const p = tenantLease.pengguna(idPengguna);
     if (req.nama === undefined && req.email === undefined && req.no_wa === undefined) {
@@ -387,7 +402,7 @@ export const tenantLease = {
   /** Sewa baru untuk penghuni lama (perpanjang atau pindah unit). */
   addSewa(user: PenggunaRow, idPengguna: number, req: SewaBaruRequest): PenghuniTerdaftar {
     auth.requireRole(user, "pemilik");
-    if (!tenantLease.sewaTerbaruPerPenghuni(user.id).has(idPengguna)) {
+    if (!tenantLease.sewaRelevanPerPenghuni(user.id).has(idPengguna)) {
       throw new ServiceError(404, "PENGHUNI_TIDAK_ADA", "Penghuni tidak ditemukan di properti Anda.");
     }
     const galatPeriode = galatPeriodeSewa(req.tanggal_mulai, req.tanggal_selesai);

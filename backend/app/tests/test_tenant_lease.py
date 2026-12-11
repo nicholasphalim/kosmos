@@ -176,3 +176,48 @@ def test_sewa_penghuni_baru_tidak_mengaktifkan_penghuni_lama(api):
     assert akun["Qiqa"] == "berakhir"
     res = api.post(f"{V}/hmr/keluhan", headers=qiqa, data={"deskripsi": "Lampu kamar mandi mati sejak pagi"})
     assert res.json()["hasil"] == "ditolak"
+
+
+def _perpanjang_dea(api, id_unit: int) -> None:
+    """Sewa Dea (A-101) berakhir 230 hari lagi; sewa berikutnya dimulai sehari setelahnya."""
+    body = {
+        "id_unit": id_unit,
+        "tanggal_mulai": tanggal_geser(231).isoformat(),
+        "tanggal_selesai": tanggal_geser(500).isoformat(),
+    }
+    res = api.post(f"{V}/pemilik/penghuni/1/sewa", headers=login_demo(api, 4), json=body)
+    assert res.status_code == 201, res.text
+
+
+def test_perpanjangan_tidak_menonaktifkan_sewa_berjalan(api):
+    """Regresi: sewa yang baru akan dimulai tidak boleh menggeser sewa yang sedang berjalan."""
+    _perpanjang_dea(api, 7)
+    dea, pemilik = login_demo(api, 1), login_demo(api, 4)
+
+    profil = api.get(f"{V}/penghuni/me", headers=dea).json()
+    assert profil["sewa"]["status_sewa"] == "aktif"
+    assert profil["sewa"]["tanggal_selesai"] == tanggal_geser(230).isoformat()
+    assert api.get(f"{V}/unit/7/sewa", headers=dea).json()["status_sewa"] == "aktif"
+    assert api.get(f"{V}/unit/7/sewa", headers=pemilik).json()["status_sewa"] == "aktif"
+
+    rows = api.get(f"{V}/pemilik/penghuni", headers=pemilik).json()
+    assert next(r for r in rows if r["pengguna"]["id"] == 1)["sewa"]["status_sewa"] == "aktif"
+    akun = {a["pengguna"]["nama"]: a["label_sewa"] for a in api.get(f"{V}/auth/demo-accounts").json()}
+    assert akun["Dea"] == "aktif"
+
+    res = api.post(f"{V}/hmr/keluhan", headers=dea, data={"deskripsi": "AC kamar tidak dingin sejak kemarin"})
+    assert res.status_code == 201, res.text
+    assert res.json()["hasil"] == "diterima"
+
+
+def test_pindah_unit_berikutnya_tidak_mengubah_unit_sekarang(api):
+    """Regresi: keluhan tetap tercatat di unit yang sedang ditempati, bukan unit sewa berikutnya."""
+    _perpanjang_dea(api, 8)
+    dea = login_demo(api, 1)
+
+    profil = api.get(f"{V}/penghuni/me", headers=dea).json()
+    assert profil["unit"]["nomor_unit"] == "A-101" and profil["sewa"]["status_sewa"] == "aktif"
+
+    res = api.post(f"{V}/hmr/keluhan", headers=dea, data={"deskripsi": "Lampu kamar mati sejak tadi malam"})
+    assert res.status_code == 201, res.text
+    assert res.json()["keluhan"]["id_unit"] == 7

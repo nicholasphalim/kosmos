@@ -127,14 +127,25 @@ def unit_milik(db: Session, id_pemilik: int) -> list[Unit]:
     return list(db.scalars(q.order_by(Unit.id)))
 
 
-def _sewa_terbaru(db: Session, **filter_) -> Sewa | None:
-    q = select(Sewa).filter_by(**filter_).order_by(Sewa.tanggal_mulai.desc(), Sewa.id.desc()).limit(1)
-    return db.scalars(q).first()
+def _sewa_relevan(db: Session, **filter_) -> Sewa | None:
+    """Sewa yang aktif hari ini (WIB); bila tidak ada, sewa dengan tanggal mulai paling akhir.
+
+    Sewa aktif didahulukan karena perpanjangan atau pindah unit boleh dibuat sebelum sewa berjalan berakhir.
+    Tanpa ini, sewa yang baru akan dimulai terpilih dan penghuni yang masih menyewa dianggap tidak aktif.
+    """
+    hari = today()
+    q = select(Sewa).filter_by(**filter_)
+    aktif = db.scalars(
+        q.where(Sewa.tanggal_mulai <= hari, Sewa.tanggal_selesai >= hari).order_by(Sewa.id.desc()).limit(1)
+    ).first()
+    if aktif is not None:
+        return aktif
+    return db.scalars(q.order_by(Sewa.tanggal_mulai.desc(), Sewa.id.desc()).limit(1)).first()
 
 
 def get_id_unit(db: Session, id_penghuni: int) -> int:
-    """Get ID Unit: unit dari sewa terbaru milik penghuni."""
-    sewa = _sewa_terbaru(db, id_penghuni=id_penghuni)
+    """Get ID Unit: unit dari sewa penghuni yang aktif hari ini, atau sewa terbarunya bila tidak ada yang aktif."""
+    sewa = _sewa_relevan(db, id_penghuni=id_penghuni)
     if sewa is None:
         raise ServiceError(404, "UNIT_TIDAK_ADA", "Penghuni tidak memiliki unit.")
     return sewa.id_unit
@@ -143,11 +154,12 @@ def get_id_unit(db: Session, id_penghuni: int) -> int:
 def get_status_sewa(db: Session, id_unit: int, id_penghuni: int | None = None) -> StatusSewa:
     """Get Status Sewa: aktif bila hari ini (WIB) di antara mulai dan selesai.
 
-    Dengan `id_penghuni`: sewa terbaru penghuni itu di unit tersebut. Unit bisa sudah disewa orang lain, dan sewa
-    penghuni baru tidak boleh membuat sewa penghuni lama ikut dianggap aktif. Tanpa `id_penghuni`: sewa terbaru unit.
+    Dengan `id_penghuni`: sewa penghuni itu di unit tersebut. Unit bisa sudah disewa orang lain, dan sewa
+    penghuni baru tidak boleh membuat sewa penghuni lama ikut dianggap aktif. Tanpa `id_penghuni`: sewa unit.
+    Sewa yang aktif hari ini didahulukan daripada sewa yang baru akan dimulai (lihat `_sewa_relevan`).
     """
     filter_ = {"id_unit": id_unit} if id_penghuni is None else {"id_unit": id_unit, "id_penghuni": id_penghuni}
-    sewa = _sewa_terbaru(db, **filter_)
+    sewa = _sewa_relevan(db, **filter_)
     if sewa is None:
         raise ServiceError(404, "SEWA_TIDAK_ADA", "Unit belum pernah disewa.")
     return _status(sewa)
@@ -221,19 +233,25 @@ def _penghuni_terdaftar(db: Session, p: Pengguna, sw: Sewa) -> PenghuniTerdaftar
     )
 
 
-def _sewa_terbaru_per_penghuni(db: Session, id_pemilik: int) -> dict[int, Sewa]:
+def _sewa_relevan_per_penghuni(db: Session, id_pemilik: int) -> dict[int, Sewa]:
+    """Per penghuni di properti pemilik: sewa yang aktif hari ini, atau sewa terbaru bila tidak ada yang aktif."""
     id_unit = [u.id for u in unit_milik(db, id_pemilik)]
+    hari = today()
+
+    def urutan(sw: Sewa) -> tuple[bool, date, int]:
+        return (_aktif(sw, hari), sw.tanggal_mulai, sw.id)
+
     hasil: dict[int, Sewa] = {}
     for sw in db.scalars(select(Sewa).where(Sewa.id_unit.in_(id_unit))):
         lama = hasil.get(sw.id_penghuni)
-        if lama is None or (sw.tanggal_mulai, sw.id) > (lama.tanggal_mulai, lama.id):
+        if lama is None or urutan(sw) > urutan(lama):
             hasil[sw.id_penghuni] = sw
     return hasil
 
 
 def list_penghuni(db: Session, id_pemilik: int) -> list[PenghuniTerdaftar]:
     rows = [
-        _penghuni_terdaftar(db, get_pengguna(db, i), sw) for i, sw in _sewa_terbaru_per_penghuni(db, id_pemilik).items()
+        _penghuni_terdaftar(db, get_pengguna(db, i), sw) for i, sw in _sewa_relevan_per_penghuni(db, id_pemilik).items()
     ]
     return sorted(rows, key=lambda r: r.pengguna.nama.lower())
 
@@ -278,7 +296,7 @@ def add_penghuni(db: Session, id_pemilik: int, req: PenghuniBaruRequest) -> Peng
 
 
 def _penghuni_milik(db: Session, id_pemilik: int, id_pengguna: int) -> tuple[Pengguna, Sewa]:
-    sw = _sewa_terbaru_per_penghuni(db, id_pemilik).get(id_pengguna)
+    sw = _sewa_relevan_per_penghuni(db, id_pemilik).get(id_pengguna)
     if sw is None:
         raise ServiceError(404, "PENGHUNI_TIDAK_ADA", "Penghuni tidak ditemukan di properti Anda.")
     return get_pengguna(db, id_pengguna), sw
